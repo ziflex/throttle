@@ -4,7 +4,7 @@
 `throttle` provides a thread-safe rate limiting mechanism that ensures your function calls don't exceed a specified rate limit (requests per second). Perfect for API rate limiting, database connection throttling, or any scenario where you need to control the execution rate of operations.
 
 **Key Features:**
-- 🚀 **Simple API** - Just call `Acquire()` before your operation
+- 🚀 **Simple API** - Call `Acquire()` or pass a context to `AcquireContext(ctx)`
 - 🔒 **Thread-safe** - Use from multiple goroutines safely  
 - ⚡ **High Performance** - Minimal overhead and memory footprint
 - 🎛️ **Configurable** - Custom clock implementations and options
@@ -18,6 +18,14 @@ go get github.com/ziflex/throttle
 ```
 
 ## Basic Usage
+
+Each throttler uses fixed one-second windows. The first admission starts the
+window. An admission exactly one second later starts a new window. After idle
+time, the next admission starts a fresh window. Unused capacity expires.
+
+Bursts can straddle a window boundary. With a limit of two, calls at 0 ms and
+999 ms fill the first window. Two more calls can start at 1000 ms. The limit
+applies to admissions, so operations can overlap and finish in any order.
 
 ### Simple Rate Limiting
 Here's the most basic example - limit operations to 5 per second:
@@ -110,14 +118,14 @@ func NewApiClient(rps uint64) *ApiClient {
 }
 
 func (c *ApiClient) Get(ctx context.Context, url string) (*http.Response, error) {
-    // Acquire permission before making the request
-    c.throttler.Acquire()
-    
     req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
     if err != nil {
         return nil, err
     }
     
+    if err := c.throttler.AcquireContext(ctx); err != nil {
+        return nil, err
+    }
     return c.httpClient.Do(req)
 }
 
@@ -205,9 +213,15 @@ Blocks the current goroutine until the operation can be executed within the rate
 - **Blocking**: Will sleep if rate limit is exceeded
 - **No return value**: Always succeeds (never returns an error)
 
+#### `throttler.AcquireContext(ctx context.Context) error`
+
+Waits for capacity or for the context to end. On admission it returns `nil`.
+If the context ends first, it returns `ctx.Err()` without consuming capacity.
+An already canceled context returns an error even with a limit of zero.
+
 ### Behavior Notes
 
-- **Rate Limit Window**: Uses a sliding window of 1 second
+- **Rate Limit Window**: Each fixed window lasts one second from its first admission
 - **Zero Limit**: Setting `limit` to `0` disables throttling (all calls pass through immediately)
 - **Thread Safety**: All methods are safe to call from multiple goroutines
 - **Memory Efficient**: Minimal memory footprint, no buffering of operations
@@ -226,6 +240,11 @@ type Clock interface {
     Sleep(dur time.Duration)
 }
 ```
+
+Each throttler serializes access to its clock. Waiters share a single sleep.
+Canceling a wait returns immediately, but a custom `Sleep` already in progress
+runs to completion. It must eventually return and `Now` must reflect elapsed time.
+If several throttlers share a clock, the clock must support concurrent use.
 
 **Custom Clock Example:**
 ```go
@@ -302,12 +321,14 @@ func (m *MockClock) Advance(dur time.Duration) {
 }
 
 // Use in tests for predictable timing
-func ExampleWithMockClock() {
+func main() {
     mockClock := NewMockClock(time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC))
     throttler := throttle.New(2, throttle.WithClock(mockClock))
     
-    // Your test logic here
-    throttler.Acquire() // Will use mock timing
+    // The third call advances the mock clock by one second.
+    throttler.Acquire()
+    throttler.Acquire()
+    throttler.Acquire()
 }
 ```
 
@@ -315,7 +336,9 @@ func ExampleWithMockClock() {
 
 ### HTTP RoundTripper
 
-The package provides convenient helpers for HTTP client throttling that integrate seamlessly with Go's standard `http` package.
+Both helpers throttle each outgoing request, including redirects. The request
+context controls both the wait and the underlying HTTP operation. If the wait
+is canceled, the wrapper closes the request body and skips the underlying transport.
 
 #### `throttle.NewRoundTripper(transport http.RoundTripper, limit uint64, options ...Option) http.RoundTripper`
 
@@ -328,6 +351,7 @@ package main
 import (
     "fmt"
     "net/http"
+    "time"
     "github.com/ziflex/throttle"
 )
 
@@ -359,6 +383,7 @@ Use an existing throttler instance for more control:
 package main
 
 import (
+    "fmt"
     "net/http"
     "time"
     "github.com/ziflex/throttle"
@@ -400,6 +425,7 @@ func makeRequests(client *http.Client, name string) {
 package main
 
 import (
+    "fmt"
     "net/http"
     "time"
     "github.com/ziflex/throttle"
@@ -430,7 +456,12 @@ func main() {
         ),
     }
     
-    // Use the client...
+    resp, err := client.Get("https://api.example.com/endpoint")
+    if err != nil {
+        fmt.Println(err)
+        return
+    }
+    resp.Body.Close()
 }
 ```
 
@@ -482,7 +513,7 @@ func main() {
 
 ### File Processing with Rate Limiting
 ```go
-package main
+package myapp
 
 import (
     "bufio"
@@ -517,7 +548,7 @@ func processFile(filename string, linesPerSecond uint64) error {
 
 ### Multiple Service Rate Limits
 ```go
-package main
+package myapp
 
 import (
     "github.com/ziflex/throttle"
@@ -555,11 +586,9 @@ func (sm *ServiceManager) SendEmail() {
 
 ## Performance Characteristics
 
-- **Low Overhead**: Minimal CPU and memory usage
-- **No Goroutine Leaks**: No background goroutines created
-- **Precise Timing**: Accurate rate limiting using system clock
-- **Scalable**: Works efficiently with hundreds of goroutines
-- **Zero Allocations**: No memory allocations during normal operation (after initialization)
+The throttler keeps a counter and a window start time. It releases its mutex
+before waiting. Callers share one wake-up signal per wait and recheck capacity
+when they wake. The throttler never buffers the operations themselves.
 
 ## Thread Safety
 
@@ -580,13 +609,13 @@ go func() { throttler.Acquire() }() // ✅ Safe
 A: Setting limit to 0 disables throttling completely. All `Acquire()` calls return immediately.
 
 **Q: How precise is the rate limiting?**  
-A: The throttler uses a sliding window approach with 1-second windows, providing accurate rate limiting for most use cases.
+A: The throttler counts admissions in fixed one-second windows. Calls can cluster on either side of a window boundary.
 
 **Q: Can I change the rate limit after creation?**  
 A: No, the rate limit is immutable after creating the throttler. Create a new instance if you need a different limit.
 
 **Q: Does this create background goroutines?**  
-A: No, the throttler doesn't create any background goroutines. It only uses the calling goroutine.
+A: The default clock uses a timer callback to wake waiters. A custom clock runs at most one background `Sleep` per throttler at a time.
 
 **Q: What's the memory footprint?**  
 A: Very small - just a few fields per throttler instance with no buffering or queuing.

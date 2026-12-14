@@ -1,22 +1,28 @@
+// Package throttle limits concurrent callers using fixed one-second windows.
 package throttle
 
 import (
+	"context"
 	"sync"
 	"time"
 )
 
 const windowSize = time.Second
 
-// Throttler manages the execution of operations so that they don't exceed a specified rate limit.
+// Throttler limits admissions in fixed one-second windows. It is safe for
+// concurrent use. Its zero value allows all operations.
 type Throttler struct {
 	mu      sync.Mutex
 	window  time.Time
+	ready   <-chan struct{}
 	clock   Clock
 	counter uint64
 	limit   uint64
 }
 
-// New creates a new instance of Throttler with a specified limit.
+// New allows up to limit admissions per window. A limit of zero disables
+// throttling. Each window starts with the first admission after the last
+// window expires.
 func New(limit uint64, setters ...Option) *Throttler {
 	opts := buildOptions(setters)
 
@@ -26,60 +32,65 @@ func New(limit uint64, setters ...Option) *Throttler {
 	}
 }
 
-// Acquire blocks until the operation can be executed within the rate limit.
+// Acquire waits for one admission without a deadline.
 func (t *Throttler) Acquire() {
-	t.mu.Lock()
-	t.advance()
-	t.mu.Unlock()
+	_ = t.AcquireContext(context.Background())
 }
 
-// advance updates the throttler state, advancing the window or incrementing the counter as necessary.
-func (t *Throttler) advance() {
-	// pass through
+// AcquireContext waits for one admission or returns ctx.Err() if canceled
+// before admission. A canceled wait consumes no capacity.
+func (t *Throttler) AcquireContext(ctx context.Context) error {
 	if t.limit == 0 {
-		return
+		return ctx.Err()
 	}
 
-	clock := t.clock
-	now := clock.Now()
-
-	// if this is the first operation, initialize the window
-	if t.window.IsZero() {
-		t.window = now
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		ready, err := t.tryAcquire(ctx)
+		if ready == nil {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ready:
+			// The window may have filled again before we were scheduled.
+		}
 	}
-
-	windowDur := now.Sub(t.window)
-
-	// if the current window has expired
-	if windowDur > windowSize {
-		// start a new window
-		t.reset(now)
-
-		return
-	}
-
-	nextCount := t.counter + 1
-
-	// if adding another operation doesn't exceed the limit
-	if t.limit >= nextCount {
-		// increment the counter
-		t.counter = nextCount
-
-		return
-	}
-
-	sleepDur := windowSize - windowDur
-
-	// if the limit is reached, wait until the current window expires
-	// we use an optional clock offset to account for clock skew.
-	clock.Sleep(sleepDur)
-
-	// after sleeping, reset to a new window starting now
-	t.reset(clock.Now())
 }
 
-// reset starts a new window from the specified start time and resets the operation counter.
-func (t *Throttler) reset(window time.Time) {
-	t.window = window
-	t.counter = 1
+// tryAcquire admits one caller or returns a shared wake-up signal. No
+// capacity is reserved while waiting, and clock calls stay serialized.
+func (t *Throttler) tryAcquire(ctx context.Context) (<-chan struct{}, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	if t.ready != nil {
+		select {
+		case <-t.ready:
+			t.ready = nil
+		default:
+			return t.ready, nil
+		}
+	}
+
+	now := t.clock.Now()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	elapsed := now.Sub(t.window)
+	if t.counter == 0 || elapsed >= windowSize {
+		t.window = now
+		t.counter = 0
+	}
+
+	if t.counter < t.limit {
+		t.counter++
+		return nil, nil
+	}
+
+	t.ready = after(t.clock, windowSize-elapsed)
+	return t.ready, nil
 }

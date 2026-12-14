@@ -6,6 +6,7 @@ type (
 		clock Clock
 	}
 
+	// Option configures a Throttler.
 	Option func(opts *options)
 )
 
@@ -23,7 +24,7 @@ func buildOptions(setters []Option) *options {
 	return opts
 }
 
-// WithClock sets a custom implementation of Clock interface.
+// WithClock supplies a custom clock in place of DefaultClock.
 func WithClock(clock Clock) Option {
 	return func(opts *options) {
 		opts.clock = clock

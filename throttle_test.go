@@ -1,17 +1,14 @@
 package throttle_test
 
 import (
-	"fmt"
-	"github.com/ziflex/throttle"
-	"math"
+	"context"
+	"slices"
 	"sync"
 	"testing"
 	"time"
-)
 
-func seconds(fraction float64) time.Duration {
-	return time.Duration(float64(time.Second) * fraction)
-}
+	"github.com/ziflex/throttle"
+)
 
 // mockClock is a test implementation of Clock for testing purposes
 type mockClock struct {
@@ -29,7 +26,7 @@ func (m *mockClock) Sleep(dur time.Duration) {
 }
 
 func TestWithClock(t *testing.T) {
-	mock := &mockClock{currentTime: time.Now()}
+	mock := &mockClock{currentTime: time.Unix(1, 0)}
 
 	// Create throttler with custom clock
 	throttler := throttle.New(1, throttle.WithClock(mock))
@@ -46,332 +43,166 @@ func TestWithClock(t *testing.T) {
 		t.Fatalf("Expected 1 sleep call on second acquire, got %d", len(mock.sleepCalls))
 	}
 
-	// Verify the sleep duration is reasonable (should be close to 1 second)
+	// The mock advances by exactly the requested duration.
 	sleepDur := mock.sleepCalls[0]
-	if sleepDur < 900*time.Millisecond || sleepDur > 1100*time.Millisecond {
-		t.Fatalf("Expected sleep duration around 1 second, got %v", sleepDur)
+	if sleepDur != time.Second {
+		t.Fatalf("Expected sleep duration of 1 second, got %v", sleepDur)
 	}
 }
 
-func TestThrottler_Do_Consistent(t *testing.T) {
-	useCases := []struct {
-		Limit uint64
-		Calls int
+func TestAcquireWindows(t *testing.T) {
+	const second = time.Second
+	for _, tc := range []struct {
+		name       string
+		limit      uint64
+		start      time.Time
+		arrivals   []time.Duration
+		admissions []time.Duration
 	}{
 		{
-			Limit: 0,
-			Calls: 10,
+			name:       "unlimited",
+			limit:      0,
+			arrivals:   []time.Duration{0, 0, 0, 1},
+			admissions: []time.Duration{0, 0, 0, 1},
 		},
 		{
-			Limit: 1,
-			Calls: 10,
+			name:       "zero clock origin",
+			limit:      1,
+			arrivals:   []time.Duration{0, second},
+			admissions: []time.Duration{0, second},
 		},
 		{
-			Limit: 5,
-			Calls: 10,
+			name:       "exact boundary with capacity left",
+			limit:      2,
+			start:      time.Unix(1, 0),
+			arrivals:   []time.Duration{0, second, second + 1, second + 2},
+			admissions: []time.Duration{0, second, second + 1, 2 * second},
 		},
 		{
-			Limit: 5,
-			Calls: 16,
+			name:       "bursts and idle time",
+			limit:      2,
+			start:      time.Unix(1, 0),
+			arrivals:   []time.Duration{0, second - 1, second - 1, second, 5 * second, 5 * second, 5 * second},
+			admissions: []time.Duration{0, second - 1, second, second, 5 * second, 5 * second, 6 * second},
 		},
-		{
-			Limit: 5,
-			Calls: 14,
-		},
-	}
-
-	for _, useCase := range useCases {
-		t.Run(fmt.Sprintf("Consistent %d RPS within %d calls", useCase.Limit, useCase.Calls), func(t *testing.T) {
-			calls := make(chan time.Time, useCase.Calls)
-			throttler := throttle.New(useCase.Limit)
-			ts := time.Now()
-
-			var wg sync.WaitGroup
-			wg.Add(useCase.Calls)
-
-			for range useCase.Calls {
-				go func() {
-					throttler.Acquire()
-					calls <- time.Now()
-					wg.Done()
-				}()
-			}
-
-			wg.Wait()
-			close(calls)
-
-			groups := map[float64]uint64{}
-
-			for c := range calls {
-				diff := c.Sub(ts)
-				dur := math.Abs(math.Floor(diff.Seconds()))
-				groups[dur]++
-			}
-
-			expected := useCase.Limit
-
-			for _, actual := range groups {
-				if expected == 0 {
-					expected = uint64(useCase.Calls)
-				}
-
-				if actual > expected {
-					t.Fatal(fmt.Sprintf("Expected %d per second, but got %d", expected, actual))
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clock := &mockClock{}
+			limiter := throttle.New(tc.limit, throttle.WithClock(clock))
+			for i, arrival := range tc.arrivals {
+				clock.currentTime = tc.start.Add(arrival)
+				limiter.Acquire()
+				if got, want := clock.currentTime.Sub(tc.start), tc.admissions[i]; got != want {
+					t.Fatalf("call %d arrived at %v and was admitted at %v, want %v", i, arrival, got, want)
 				}
 			}
 		})
 	}
 }
 
-func TestThrottler_Do_Sporadic(t *testing.T) {
-	type Burst struct {
-		Warmup  time.Duration
-		Latency time.Duration
-		Calls   int
+func TestAcquireConcurrent(t *testing.T) {
+	clock := &mockClock{}
+	limiter := throttle.New(5, throttle.WithClock(clock))
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			limiter.Acquire()
+		}()
 	}
+	close(start)
+	wg.Wait()
 
-	useCases := []struct {
-		Limit    uint64
-		Calls    []Burst
-		Expected map[float64]uint64
-	}{
-		{
-			Limit: 10,
-			Calls: []Burst{
-				{
-					Warmup: seconds(0.99),
-					Calls:  5,
-				},
-				{
-					Warmup: seconds(0.99),
-					Calls:  2,
-				},
-				{
-					Warmup: seconds(0.5),
-					Calls:  4,
-				},
-			},
-			Expected: map[float64]uint64{
-				0: 5,
-				1: 2,
-				2: 4,
-			},
-		},
-		{
-			Limit: 5,
-			Calls: []Burst{
-				{
-					Calls:   5,
-					Latency: seconds(0.255),
-				},
-				{
-					Warmup:  seconds(0.2),
-					Calls:   6,
-					Latency: seconds(0.45),
-				},
-			},
-			Expected: map[float64]uint64{
-				0: 3,
-				1: 3,
-				2: 2,
-				3: 2,
-				4: 1,
-			},
-		},
-	}
-
-	for _, useCase := range useCases {
-		t.Run(fmt.Sprintf("Sporadic %d RPS within %d calls", useCase.Limit, useCase.Calls), func(t *testing.T) {
-			var buffer int
-
-			for _, tp := range useCase.Calls {
-				buffer += tp.Calls
-			}
-
-			calls := make(chan time.Time, buffer)
-			throttler := throttle.New(useCase.Limit)
-			ts := time.Now()
-
-			var wg sync.WaitGroup
-			wg.Add(len(useCase.Calls))
-
-			go func() {
-				for _, tpl := range useCase.Calls {
-					warmup := tpl.Warmup
-					latency := tpl.Latency
-					callNum := tpl.Calls
-
-					if warmup > 0 {
-						time.Sleep(warmup)
-					}
-
-					for range callNum {
-						throttler.Acquire()
-
-						if latency > 0 {
-							time.Sleep(latency)
-						}
-
-						calls <- time.Now()
-					}
-
-					wg.Done()
-				}
-			}()
-
-			wg.Wait()
-			close(calls)
-
-			groups := map[float64]uint64{}
-
-			for c := range calls {
-				diff := c.Sub(ts)
-				dur := math.Abs(math.Floor(diff.Seconds()))
-				groups[dur]++
-
-				// fmt.Println(fmt.Sprintf("Elapsed %ds", int64(dur)))
-			}
-
-			for sec, actual := range groups {
-				expected, found := useCase.Expected[sec]
-
-				if !found {
-					t.Fatal(fmt.Sprintf("Expected to have calls within %ds time range", int64(sec)))
-				}
-
-				if actual != expected {
-					t.Fatal(fmt.Sprintf("Expected %d per second, but got %d", expected, actual))
-				}
-			}
-		})
+	// Sixteen admissions at five per window require exactly three waits,
+	// regardless of which goroutines get the first five slots.
+	want := []time.Duration{time.Second, time.Second, time.Second}
+	if !slices.Equal(clock.sleepCalls, want) {
+		t.Fatalf("sleeps = %v, want %v", clock.sleepCalls, want)
 	}
 }
 
-func TestThrottler_Do_Parallel(t *testing.T) {
-	type Call struct {
-		Latency time.Duration
+func TestAcquireContextAlreadyCanceled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	for _, limit := range []uint64{0, 1} {
+		clock := &mockClock{}
+		limiter := throttle.New(limit, throttle.WithClock(clock))
+		if err := limiter.AcquireContext(ctx); err != context.Canceled {
+			t.Fatalf("limit %d: got %v, want context.Canceled", limit, err)
+		}
+		limiter.Acquire()
+		if len(clock.sleepCalls) != 0 {
+			t.Fatalf("limit %d: canceled call consumed capacity", limit)
+		}
+	}
+}
+
+type gatedClock struct {
+	mockClock
+	sleeping chan struct{}
+	resume   chan struct{}
+}
+
+func newGatedClock(t *testing.T) *gatedClock {
+	c := &gatedClock{sleeping: make(chan struct{}), resume: make(chan struct{}, 1)}
+	t.Cleanup(func() { close(c.resume) })
+	return c
+}
+
+func (c *gatedClock) Sleep(d time.Duration) {
+	if len(c.sleepCalls) == 0 {
+		close(c.sleeping)
+		<-c.resume
+	}
+	c.mockClock.Sleep(d)
+}
+
+// The timeout only guards against deadlock. Tests advance the clock explicitly.
+func receive[T any](t *testing.T, ch <-chan T) (value T) {
+	t.Helper()
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	select {
+	case value = <-ch:
+	case <-timer.C:
+		t.Fatal("timed out waiting for the throttler")
+	}
+	return value
+}
+
+func TestAcquireContextWhileWaiting(t *testing.T) {
+	clock := newGatedClock(t)
+	limiter := throttle.New(1, throttle.WithClock(clock))
+	limiter.Acquire()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	waiting := make(chan error, 1)
+	go func() { waiting <- limiter.AcquireContext(ctx) }()
+	receive(t, clock.sleeping)
+
+	// A second waiter must be able to time out independently, even if
+	// the first waiter is still asleep.
+	short, stop := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	defer stop()
+	queued := make(chan error, 1)
+	go func() { queued <- limiter.AcquireContext(short) }()
+	if err := receive(t, queued); err != context.DeadlineExceeded {
+		t.Fatalf("queued caller got %v, want context.DeadlineExceeded", err)
+	}
+	cancel()
+	if err := receive(t, waiting); err != context.Canceled {
+		t.Fatalf("first caller got %v, want context.Canceled", err)
 	}
 
-	useCases := []struct {
-		Limit    uint64
-		Calls    []Call
-		Expected map[float64]uint64
-	}{
-		{
-			Limit: 1,
-			Calls: []Call{
-				{},
-				{},
-				{},
-				{},
-				{},
-			},
-			Expected: map[float64]uint64{
-				0: 1,
-				1: 1,
-				2: 1,
-				3: 1,
-				4: 1,
-			},
-		},
-		{
-			Limit: 5,
-			Calls: []Call{
-				{
-					Latency: seconds(0.99),
-				},
-				{
-					Latency: seconds(0.99),
-				},
-				{
-					Latency: seconds(0.99),
-				},
-				{
-					Latency: seconds(0.99),
-				},
-				{
-					Latency: seconds(0.99),
-				},
-			},
-			Expected: map[float64]uint64{
-				0: 5,
-			},
-		},
-
-		{
-			Limit: 5,
-			Calls: []Call{
-				{
-					Latency: seconds(0.1),
-				},
-				{
-					Latency: seconds(0.1),
-				},
-				{
-					Latency: seconds(0.1),
-				},
-				{
-					Latency: seconds(0.1),
-				},
-				{
-					Latency: seconds(0.1),
-				},
-				{},
-			},
-			Expected: map[float64]uint64{
-				0: 5,
-				1: 1,
-			},
-		},
+	clock.resume <- struct{}{}
+	if err := limiter.AcquireContext(context.Background()); err != nil {
+		t.Fatal(err)
 	}
-
-	for _, useCase := range useCases {
-		t.Run(fmt.Sprintf("Parallel %d RPS", useCase.Limit), func(t *testing.T) {
-			calls := make(chan time.Time, len(useCase.Calls))
-			throttler := throttle.New(useCase.Limit)
-			ts := time.Now()
-
-			var wg sync.WaitGroup
-			wg.Add(len(useCase.Calls))
-
-			for _, tpl := range useCase.Calls {
-				go func(latency time.Duration) {
-					defer wg.Done()
-
-					throttler.Acquire()
-
-					if latency > 0 {
-						time.Sleep(latency)
-					}
-
-					calls <- time.Now()
-				}(tpl.Latency)
-			}
-
-			wg.Wait()
-			close(calls)
-
-			groups := map[float64]uint64{}
-
-			for c := range calls {
-				diff := c.Sub(ts)
-				dur := math.Abs(math.Floor(diff.Seconds()))
-				groups[dur]++
-
-				// fmt.Println(fmt.Sprintf("Elapsed %ds", int64(dur)))
-			}
-
-			for sec, actual := range groups {
-				expected, found := useCase.Expected[sec]
-
-				if !found {
-					t.Fatal(fmt.Sprintf("Expected to have calls within %ds time range", int64(sec)))
-				}
-
-				if actual != expected {
-					t.Fatal(fmt.Sprintf("Expected %d per second, but got %d", expected, actual))
-				}
-			}
-		})
+	if !slices.Equal(clock.sleepCalls, []time.Duration{time.Second}) {
+		t.Fatalf("canceled calls consumed capacity, sleeps = %v", clock.sleepCalls)
 	}
 }
