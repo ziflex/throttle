@@ -13,6 +13,7 @@ func (t *throttledRoundTripper) RoundTrip(request *http.Request) (*http.Response
 		if request.Body != nil {
 			_ = request.Body.Close()
 		}
+
 		return nil, err
 	}
 

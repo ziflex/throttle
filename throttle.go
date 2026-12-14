@@ -48,10 +48,13 @@ func (t *Throttler) AcquireContext(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+
 		ready, err := t.tryAcquire(ctx)
+
 		if ready == nil {
 			return err
 		}
+
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -77,10 +80,13 @@ func (t *Throttler) tryAcquire(ctx context.Context) (<-chan struct{}, error) {
 	}
 
 	now := t.clock.Now()
+
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+
 	elapsed := now.Sub(t.window)
+
 	if t.counter == 0 || elapsed >= windowSize {
 		t.window = now
 		t.counter = 0
@@ -88,9 +94,11 @@ func (t *Throttler) tryAcquire(ctx context.Context) (<-chan struct{}, error) {
 
 	if t.counter < t.limit {
 		t.counter++
+
 		return nil, nil
 	}
 
 	t.ready = after(t.clock, windowSize-elapsed)
+
 	return t.ready, nil
 }

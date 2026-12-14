@@ -26,6 +26,7 @@ func (c *DefaultClock) Sleep(dur time.Duration) {
 // at a time, even if every caller cancels.
 func after(clock Clock, d time.Duration) <-chan struct{} {
 	ready := make(chan struct{})
+
 	if _, ok := clock.(*DefaultClock); ok {
 		time.AfterFunc(d, func() { close(ready) })
 	} else {
@@ -34,5 +35,6 @@ func after(clock Clock, d time.Duration) <-chan struct{} {
 			close(ready)
 		}()
 	}
+
 	return ready
 }
